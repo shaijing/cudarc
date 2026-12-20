@@ -215,7 +215,7 @@ pub fn get_lib_name_candidates(lib_name: &str) -> std::vec::Vec<std::string::Str
     let major = env!("CUDA_MAJOR_VERSION");
     let minor = env!("CUDA_MINOR_VERSION");
 
-    [
+    let mut candidates: std::vec::Vec<_> = [
         std::format!("{DLL_PREFIX}{lib_name}{DLL_SUFFIX}"),
         std::format!("{DLL_PREFIX}{lib_name}{pointer_width}{DLL_SUFFIX}"),
         std::format!("{DLL_PREFIX}{lib_name}{pointer_width}_{major}{DLL_SUFFIX}"),
@@ -239,5 +239,40 @@ pub fn get_lib_name_candidates(lib_name: &str) -> std::vec::Vec<std::string::Str
         // See issue #296
         std::format!("{DLL_PREFIX}{lib_name}{DLL_SUFFIX}.1"),
     ]
-    .into()
+    .into();
+
+    // Reuse a matching SONAME loaded by the host process (#603). Keep other
+    // versions after the unversioned name in case the exact match is absent.
+    if cfg!(target_os = "linux") {
+        let version = match lib_name {
+            "cublas" | "cublasLt" => major,
+            "cudnn" if cfg!(feature = "cudnn-08009") => "8",
+            "cudnn" => "9",
+            _ => return candidates,
+        };
+        let soname = std::format!("{DLL_PREFIX}{lib_name}{DLL_SUFFIX}.{version}");
+        candidates.retain(|name| name != &soname);
+        candidates.insert(0, soname);
+    }
+    candidates
+}
+
+#[cfg(all(test, feature = "dynamic-loading", target_os = "linux"))]
+#[test]
+fn prefer_matching_soname_before_unversioned_library() {
+    let cuda = env!("CUDA_MAJOR_VERSION");
+    let cudnn = if cfg!(feature = "cudnn-08009") {
+        "8"
+    } else {
+        "9"
+    };
+    for (lib, version) in [("cublas", cuda), ("cublasLt", cuda), ("cudnn", cudnn)] {
+        let names = get_lib_name_candidates(lib);
+        let soname = std::format!("lib{lib}.so.{version}");
+        assert_eq!(names[0], soname);
+        assert_eq!(names[1], std::format!("lib{lib}.so"));
+        assert!(!names[2..].contains(&soname));
+        assert!(names[2..].contains(&std::format!("lib{lib}.so.10")));
+    }
+    assert_eq!(get_lib_name_candidates("curand")[0], "libcurand.so");
 }
